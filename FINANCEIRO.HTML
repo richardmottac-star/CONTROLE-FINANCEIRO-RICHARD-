@@ -1,0 +1,322 @@
+// server.js
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import dayjs from 'dayjs';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const DATA_FILE = path.join(process.cwd(), 'data.json');
+
+// 1) Util: carregar/salvar dados
+function loadDB() {
+  if (!fs.existsSync(DATA_FILE)) {
+    fs.writeFileSync(DATA_FILE, JSON.stringify({
+      lancamentos: [], // {id,tipo,descricao,categoria,valor,data,status,recorrente,templateId}
+      templates: [],   // {id,tipo,descricao,categoria,diaDoMes,ativo}
+      seqLanc: 1,
+      seqTemp: 1
+    }, null, 2));
+  }
+  return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+}
+function saveDB(db) {
+  fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2));
+}
+
+// 2) Middlewares
+app.use(express.json());
+
+// 3) Página única (dashboard simples)
+app.get('/', (_req, res) => {
+  res.type('html').send(`
+<!doctype html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Meu Financeiro</title>
+<style>
+  body { font-family: system-ui, Arial; background:#f6f7fb; margin:0; }
+  header { padding:16px; background:white; box-shadow:0 1px 4px rgba(0,0,0,.06); position:sticky; top:0; }
+  .wrap { max-width:1000px; margin:24px auto; padding:0 16px; }
+  .grid { display:grid; gap:12px; grid-template-columns: repeat(4, 1fr); }
+  .card { background:white; padding:12px; border-radius:8px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+  .full { grid-column: 1 / -1; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid #eee; font-size:14px; }
+  .btn { padding:8px 12px; border:none; border-radius:6px; cursor:pointer; }
+  .btn-primary { background:#2563eb; color:white; }
+  .btn-green { background:#16a34a; color:white; }
+  .badge { padding:4px 8px; border-radius:12px; font-size:12px; display:inline-block; }
+  .pending { background:#fef3c7; color:#92400e; }
+  .paid { background:#dcfce7; color:#166534; }
+  .danger { color:#dc2626; }
+  input, select { padding:8px; border:1px solid #ddd; border-radius:6px; width:100%; }
+  .row { display:grid; grid-template-columns: repeat(3, 1fr); gap:12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1 style="margin:0">Meu Financeiro</h1>
+    <small>Despesas, receitas, recorrentes e avisos de vencimento</small>
+  </div>
+</header>
+<div class="wrap">
+  <div class="grid">
+    <div class="card">
+      <div style="font-size:12px;color:#666">Receitas (mês)</div>
+      <div id="kpiReceitas" style="font-weight:700;font-size:18px">R$ 0,00</div>
+    </div>
+    <div class="card">
+      <div style="font-size:12px;color:#666">Despesas (mês)</div>
+      <div id="kpiDespesas" class="danger" style="font-weight:700;font-size:18px">R$ 0,00</div>
+    </div>
+    <div class="card">
+      <div style="font-size:12px;color:#666">Saldo (mês)</div>
+      <div id="kpiSaldo" style="font-weight:700;font-size:18px">R$ 0,00</div>
+    </div>
+    <div class="card">
+      <div style="font-size:12px;color:#666">% recorrentes</div>
+      <div id="kpiRecorrentes" style="font-weight:700;font-size:18px">0%</div>
+    </div>
+  </div>
+
+  <div class="card full" style="margin-top:12px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      <h2 style="margin:0;font-size:18px">Lançamentos do mês</h2>
+      <div style="display:flex;gap:8px">
+        <button class="btn btn-primary" onclick="openForm('despesa')">Nova despesa</button>
+        <button class="btn btn-green" onclick="openForm('receita')">Nova receita</button>
+      </div>
+    </div>
+    <table>
+      <thead><tr>
+        <th>Tipo</th><th>Descrição</th><th>Categoria</th><th>Valor</th><th>Data</th><th>Status</th><th>Recorrente</th><th>Ações</th>
+      </tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+  <div class="card full" style="margin-top:12px">
+    <h2 style="margin:0 0 12px 0;font-size:18px">A vencer (7 dias)</h2>
+    <ul id="avisos"></ul>
+  </div>
+
+  <div id="modal" class="card full" style="margin-top:12px; display:none">
+    <h3 id="modalTitle" style="margin:0 0 12px 0"></h3>
+    <div class="row">
+      <div>
+        <label>Descrição</label>
+        <input id="descricao" />
+      </div>
+      <div>
+        <label>Categoria</label>
+        <input id="categoria" />
+      </div>
+      <div>
+        <label>Valor</label>
+        <input id="valor" type="number" step="0.01" />
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <div>
+        <label>Data (YYYY-MM-DD)</label>
+        <input id="data" />
+      </div>
+      <div>
+        <label>Status</label>
+        <select id="status">
+          <option value="pendente">pendente</option>
+          <option value="pago">pago</option>
+          <option value="recebido">recebido</option>
+        </select>
+      </div>
+      <div>
+        <label>Recorrente?</label>
+        <select id="recorrente">
+          <option value="false">Não</option>
+          <option value="true">Sim</option>
+        </select>
+      </div>
+    </div>
+    <div style="margin-top:12px; display:flex; gap:8px">
+      <button class="btn btn-primary" onclick="save()">Salvar</button>
+      <button class="btn" onclick="closeForm()">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let currentType = 'despesa';
+let editingId = null;
+
+function brl(n){ return n.toLocaleString('pt-BR',{style:'currency',currency:'BRL'}); }
+function openForm(type){ currentType = type; document.getElementById('modalTitle').innerText = 'Nova ' + type; editingId = null; document.getElementById('modal').style.display='block'; }
+function closeForm(){ document.getElementById('modal').style.display='none'; }
+
+async function load(){
+  const res = await fetch('/api/lancamentos');
+  const data = await res.json();
+  renderTable(data);
+  renderKPIs(data);
+  const av = await fetch('/api/avisos/proximos');
+  const avis = await av.json();
+  renderAvisos(avis);
+}
+function renderKPIs(items){
+  const month = new Date().toISOString().slice(0,7);
+  const mm = items.filter(i => i.data.startsWith(month));
+  const receitas = mm.filter(i => i.tipo==='receita').reduce((s,i)=>s+Number(i.valor||0),0);
+  const despesas = mm.filter(i => i.tipo==='despesa').reduce((s,i)=>s+Number(i.valor||0),0);
+  const saldo = receitas - despesas;
+  const recCount = mm.filter(i => i.recorrente).length;
+  const percRec = mm.length ? Math.round((recCount/mm.length)*100) : 0;
+  document.getElementById('kpiReceitas').innerText = brl(receitas);
+  document.getElementById('kpiDespesas').innerText = brl(despesas);
+  document.getElementById('kpiSaldo').innerText = brl(saldo);
+  document.getElementById('kpiRecorrentes').innerText = percRec + '%';
+}
+function renderTable(items){
+  const tbody = document.getElementById('tbody');
+  tbody.innerHTML = items.map(i => `
+    <tr>
+      <td>${i.tipo}</td>
+      <td>${i.descricao}</td>
+      <td>${i.categoria||''}</td>
+      <td>${brl(Number(i.valor||0))}</td>
+      <td>${i.data}</td>
+      <td><span class="badge ${i.status==='pendente'?'pending':'paid'}">${i.status}</span></td>
+      <td>${i.recorrente?'Sim':'Não'}</td>
+      <td>
+        <button class="btn" onclick="edit(${i.id})">Editar</button>
+        <button class="btn danger" onclick="del(${i.id})">Excluir</button>
+      </td>
+    </tr>
+  `).join('');
+}
+function renderAvisos(items){
+  const ul = document.getElementById('avisos');
+  ul.innerHTML = items.map(i => `<li>${i.descricao} — vence ${i.data}</li>`).join('');
+}
+async function save(){
+  const body = {
+    tipo: currentType,
+    descricao: document.getElementById('descricao').value,
+    categoria: document.getElementById('categoria').value,
+    valor: document.getElementById('valor').value,
+    data: document.getElementById('data').value,
+    status: document.getElementById('status').value,
+    recorrente: document.getElementById('recorrente').value === 'true'
+  };
+  const url = editingId ? '/api/lancamentos/'+editingId : '/api/lancamentos';
+  const method = editingId ? 'PATCH' : 'POST';
+  await fetch(url,{ method, headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  closeForm(); load();
+}
+async function edit(id){
+  const res = await fetch('/api/lancamentos');
+  const data = await res.json();
+  const it = data.find(x=>x.id===id);
+  if(!it) return;
+  editingId = id;
+  currentType = it.tipo;
+  document.getElementById('modalTitle').innerText = 'Editar ' + it.tipo;
+  document.getElementById('descricao').value = it.descricao||'';
+  document.getElementById('categoria').value = it.categoria||'';
+  document.getElementById('valor').value = it.valor||'';
+  document.getElementById('data').value = it.data||'';
+  document.getElementById('status').value = it.status||'pendente';
+  document.getElementById('recorrente').value = it.recorrente ? 'true':'false';
+  document.getElementById('modal').style.display='block';
+}
+async function del(id){
+  await fetch('/api/lancamentos/'+id,{ method:'DELETE' });
+  load();
+}
+load();
+</script>
+</body>
+</html>
+  `);
+});
+
+// 4) API: lançamentos
+app.get('/api/lancamentos', (_req, res) => {
+  const db = loadDB();
+  res.json(db.lancamentos);
+});
+app.post('/api/lancamentos', (req, res) => {
+  const db = loadDB();
+  const { tipo, descricao, categoria, valor, data, status = 'pendente', recorrente = false, templateId = null } = req.body;
+  const lanc = { id: db.seqLanc++, tipo, descricao, categoria, valor, data, status, recorrente, templateId };
+  db.lancamentos.push(lanc);
+  saveDB(db);
+  res.status(201).json(lanc);
+});
+app.patch('/api/lancamentos/:id', (req, res) => {
+  const db = loadDB();
+  const idx = db.lancamentos.findIndex(l => l.id === Number(req.params.id));
+  if (idx === -1) return res.status(404).json({ error: 'Não encontrado' });
+  db.lancamentos[idx] = { ...db.lancamentos[idx], ...req.body };
+  saveDB(db);
+  res.json(db.lancamentos[idx]);
+});
+app.delete('/api/lancamentos/:id', (req, res) => {
+  const db = loadDB();
+  const idx = db.lancamentos.findIndex(l => l.id === Number(req.params.id));
+  if (idx === -1) return res.status(404).json({ error: 'Não encontrado' });
+  const [removed] = db.lancamentos.splice(idx, 1);
+  saveDB(db);
+  res.json(removed);
+});
+
+// 5) API: templates recorrentes
+app.get('/api/templates', (_req, res) => {
+  const db = loadDB();
+  res.json(db.templates);
+});
+app.post('/api/templates', (req, res) => {
+  const db = loadDB();
+  const { tipo, descricao, categoria, diaDoMes, ativo = true } = req.body;
+  const t = { id: db.seqTemp++, tipo, descricao, categoria, diaDoMes, ativo };
+  db.templates.push(t);
+  saveDB(db);
+  res.status(201).json(t);
+});
+app.post('/api/templates/:id/gerar', (req, res) => {
+  const db = loadDB();
+  const template = db.templates.find(t => t.id === Number(req.params.id));
+  if (!template) return res.status(404).json({ error: 'Template não encontrado' });
+  const { ano, mes, valor, status = 'pendente' } = req.body;
+  const data = dayjs(`${ano}-${String(mes).padStart(2,'0')}-${String(template.diaDoMes).padStart(2,'0')}`).format('YYYY-MM-DD');
+  const lanc = {
+    id: db.seqLanc++,
+    tipo: template.tipo,
+    descricao: template.descricao,
+    categoria: template.categoria,
+    valor,
+    data,
+    status,
+    recorrente: true,
+    templateId: template.id
+  };
+  db.lancamentos.push(lanc);
+  saveDB(db);
+  res.status(201).json(lanc);
+});
+
+// 6) API: avisos próximos 7 dias
+app.get('/api/avisos/proximos', (_req, res) => {
+  const db = loadDB();
+  const hoje = dayjs();
+  const limite = hoje.add(7, 'day');
+  const proximos = db.lancamentos.filter(l => {
+    const d = dayjs(l.data);
+    return l.tipo === 'despesa' && (l.status === 'pendente') && d.isAfter(hoje.subtract(1,'day')) && d.isBefore(limite.add(1,'day'));
+  });
+  res.json(proximos);
+});
+
+app.listen(PORT, () => console.log('Rodando em http://localhost:' + PORT));
